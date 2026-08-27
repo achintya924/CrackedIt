@@ -1,6 +1,7 @@
-"""Phase 2: a single CrewAI research agent for interview preparation.
+"""The company research agent for interview preparation.
 
-One agent, one task, one crew. No interview-question or resume agents yet.
+Run this file directly for single-agent mode. The agent and task are also
+exposed separately so crew.py can compose them with the interview agent.
 """
 
 import os
@@ -54,11 +55,9 @@ def build_llm() -> LLM:
     return LLM(model=MODEL, temperature=0.3)
 
 
-def build_crew() -> Crew:
-    """Build a fresh one-agent crew, so runs don't share state."""
-    llm = build_llm()
-
-    researcher = Agent(
+def build_research_agent(llm: LLM | None = None) -> Agent:
+    """The research agent on its own, so a larger crew can reuse it."""
+    return Agent(
         role="Company Research Analyst for Interview Preparation",
         goal=(
             "Research {company} and surface only what a candidate actually "
@@ -73,13 +72,16 @@ def build_crew() -> Crew:
             "filler and you never state a fact you did not find in search."
         ),
         tools=[tavily_search],
-        llm=llm,
+        llm=llm or build_llm(),
         # Without this the agent guesses the year and searches for stale news.
         inject_date=True,
         verbose=False,
     )
 
-    task = Task(
+
+def build_research_task(agent: Agent) -> Task:
+    """The research task on its own, so it can be passed as context."""
+    return Task(
         description=(
             "Research the company: {company}.\n\n"
             "Search for current information, then report ONLY what is useful "
@@ -119,10 +121,18 @@ def build_crew() -> Crew:
             "Plain text only - no citation markers, footnote brackets, or "
             "reference numbers anywhere in the output."
         ),
-        agent=researcher,
+        agent=agent,
     )
 
-    return Crew(agents=[researcher], tasks=[task], verbose=False)
+
+def build_crew() -> Crew:
+    """Build a fresh one-agent crew, so runs don't share state."""
+    researcher = build_research_agent()
+    return Crew(
+        agents=[researcher],
+        tasks=[build_research_task(researcher)],
+        verbose=False,
+    )
 
 
 def research_company(company: str) -> str:
