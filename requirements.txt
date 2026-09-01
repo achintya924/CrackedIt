@@ -3,3 +3,9 @@ crewai-tools
 python-dotenv
 openai
 tavily-python
+
+# Local resume RAG. pdfplumber and chromadb already arrive via crewai, but
+# they are direct dependencies here, so they are declared rather than assumed.
+pdfplumber
+sentence-transformers
+chromadb

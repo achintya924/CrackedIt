@@ -35,6 +35,11 @@ htmlcov/
 .claude/scheduled_tasks.lock
 .claude/settings.local.json
 
+# Personal data - never commit. The resume is the user's own document and
+# resume_db/ holds its text and embeddings, which are just as sensitive.
+data/
+resume_db/
+
 # OS
 .DS_Store
 Thumbs.db
