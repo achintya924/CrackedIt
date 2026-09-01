@@ -8,18 +8,45 @@ The interview and resume tasks are siblings: both read the research, neither
 reads the other.
 """
 
+import os
 import sys
+from typing import TypeVar
 
 from crewai import Crew, Process
+from openai import OpenAI
+from pydantic import BaseModel
 
 from agents.interview_agent import build_interview_agent, build_interview_task
 from agents.research_agent import (
     CURRENT_YEAR,
+    GROQ_BASE_URL,
+    MODEL,
     build_llm,
     build_research_agent,
     build_research_task,
 )
 from agents.resume_agent import build_resume_agent, build_resume_task
+from schemas import CompanyResearch, InterviewQuestionSet, ResumeSuggestionSet
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
+
+# Verbatim conversion emits roughly as much JSON as the prose it is given,
+# plus field scaffolding. Headroom is cheap; a truncated document is not.
+STRUCTURING_MAX_TOKENS = 8000
+
+# Structuring happens after the crew finishes, not inside it. CrewAI's
+# output_pydantic sends the schema on the same call that carries the agent's
+# tools, and Groq rejects that combination outright ("tool call validation
+# failed"), so every tool-using agent fails. Converting the finished prose in
+# a separate, tool-free call sidesteps it entirely and is reliable.
+STRUCTURING_SYSTEM_PROMPT = (
+    "You convert a finished report into the given schema. Copy the content "
+    "across exactly as written: preserve every figure, metric, product name "
+    "and phrasing verbatim. Do not summarise, reword, embellish, reorder or "
+    "drop anything, and never add a fact the report does not contain. Split "
+    "the prose into the schema's fields; if a field has no matching content, "
+    "return an empty list for it."
+)
 
 
 def build_prep_crew() -> Crew:
@@ -54,8 +81,71 @@ def build_prep_crew() -> Crew:
     )
 
 
-def prepare(company: str, role: str) -> tuple[str, str, str]:
-    """Run the crew, returning (research, interview questions, resume tips)."""
+def _structuring_client() -> tuple[OpenAI, str] | None:
+    """An OpenAI-compatible client and model id for the conversion calls."""
+    if MODEL.startswith("groq/"):
+        return (
+            OpenAI(api_key=os.getenv("GROQ_API_KEY"), base_url=GROQ_BASE_URL),
+            MODEL.removeprefix("groq/"),
+        )
+    if MODEL.startswith("openai/"):
+        return OpenAI(), MODEL.removeprefix("openai/")
+
+    print(f"Error: no schema-parsing client for model {MODEL!r}.")
+    return None
+
+
+def structure(
+    prose: str, model_cls: type[ModelT], company: str, role: str
+) -> ModelT | None:
+    """Convert one agent's prose output into its schema.
+
+    No tools are involved in this call, which is precisely why it works.
+    Returns None rather than raising if the conversion fails.
+    """
+    if not prose:
+        return None
+
+    client = _structuring_client()
+    if client is None:
+        return None
+    api, model_id = client
+
+    try:
+        completion = api.beta.chat.completions.parse(
+            model=model_id,
+            messages=[
+                {"role": "system", "content": STRUCTURING_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"Company: {company}\nRole: {role}\n\nReport:\n{prose}",
+                },
+            ],
+            response_format=model_cls,
+            # The research brief is the longest output and its JSON overflows
+            # the default cap, which surfaces as json_validate_failed rather
+            # than as a truncation error.
+            max_completion_tokens=STRUCTURING_MAX_TOKENS,
+        )
+        return completion.choices[0].message.parsed
+    except Exception as exc:
+        print(
+            f"Error: could not structure {model_cls.__name__} for "
+            f"{company!r}/{role!r}: {type(exc).__name__}: {exc}"
+        )
+        return None
+
+
+def prepare(
+    company: str, role: str
+) -> tuple[
+    CompanyResearch | None, InterviewQuestionSet | None, ResumeSuggestionSet | None
+]:
+    """Run the crew, then convert each prose output into its schema.
+
+    Any output that could not be coerced comes back as None rather than a
+    half-parsed object.
+    """
     try:
         result = build_prep_crew().kickoff(
             inputs={"company": company, "role": role, "year": CURRENT_YEAR}
@@ -63,21 +153,23 @@ def prepare(company: str, role: str) -> tuple[str, str, str]:
     except Exception as exc:
         print(f"Error: prep failed for {company!r}/{role!r}: "
               f"{type(exc).__name__}: {exc}")
-        return "", "", ""
+        return None, None, None
 
-    outputs = [str(t) for t in result.tasks_output]
-    outputs += [""] * (3 - len(outputs))
-    return outputs[0], outputs[1], outputs[2]
+    prose = [str(t) for t in result.tasks_output]
+    prose += [""] * (3 - len(prose))
+
+    return (
+        structure(prose[0], CompanyResearch, company, role),
+        structure(prose[1], InterviewQuestionSet, company, role),
+        structure(prose[2], ResumeSuggestionSet, company, role),
+    )
 
 
 if __name__ == "__main__":
     # LLM output carries rupee signs and curly quotes, which crash cp1252.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    cases = [
-        ("Infosys", "Digital Specialist Engineer"),
-        ("Zoho", "Software Development Engineer"),
-    ]
+    cases = [("Zoho", "Backend Engineer - Database and Query Performance")]
 
     for company, role in cases:
         print("#" * 70)
@@ -86,14 +178,48 @@ if __name__ == "__main__":
 
         research, questions, resume = prepare(company, role)
 
-        for label, text, empty in (
-            ("RESEARCH", research, "(no research)"),
-            ("INTERVIEW QUESTIONS", questions, "(no questions)"),
-            ("RESUME SUGGESTIONS", resume, "(no suggestions)"),
-        ):
-            print("\n" + "=" * 70)
-            print(label)
-            print("=" * 70)
-            print(text if text else empty)
+        print("\n" + "=" * 70)
+        print(f"RESEARCH  ({type(research).__name__})")
+        print("=" * 70)
+        if research is None:
+            print("(schema conversion failed)")
+        else:
+            print(f"company: {research.company}")
+            for field in (
+                "what_they_do",
+                "recent_news",
+                "what_a_candidate_should_know",
+                "talking_points",
+            ):
+                values = getattr(research, field)
+                print(f"\n{field}  ({len(values)} items)")
+                for v in values:
+                    print(f"  - {v}")
+
+        print("\n" + "=" * 70)
+        print(f"INTERVIEW QUESTIONS  ({type(questions).__name__})")
+        print("=" * 70)
+        if questions is None:
+            print("(schema conversion failed)")
+        else:
+            print(f"company: {questions.company} | role: {questions.role}")
+            print(f"questions: {len(questions.questions)}")
+            for i, q in enumerate(questions.questions, start=1):
+                print(f"\n  [{i}] question : {q.question}")
+                print(f"      rationale: {q.rationale}")
+
+        print("\n" + "=" * 70)
+        print(f"RESUME SUGGESTIONS  ({type(resume).__name__})")
+        print("=" * 70)
+        if resume is None:
+            print("(schema conversion failed)")
+        else:
+            print(f"company: {resume.company} | role: {resume.role}")
+            print(f"bullets: {len(resume.bullets)} | gaps: {len(resume.gaps)}")
+            for i, b in enumerate(resume.bullets, start=1):
+                print(f"\n  [{i}] bullet   : {b.bullet}")
+                print(f"      rationale: {b.rationale}")
+            for g in resume.gaps:
+                print(f"\n  gap: {g}")
 
         print()
