@@ -5,6 +5,7 @@ only to answer "does search work, and what does Tavily actually return?"
 Results are passed back raw and unfiltered on purpose.
 """
 
+import logging
 import os
 import sys
 
@@ -15,6 +16,8 @@ from tavily.errors import (
     MissingAPIKeyError,
     UsageLimitExceededError,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def search_web(query: str) -> list[dict]:
@@ -27,20 +30,20 @@ def search_web(query: str) -> list[dict]:
 
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
-        print("Error: TAVILY_API_KEY is not set. Add it to your .env file.")
+        logger.error("TAVILY_API_KEY is not set. Add it to your .env file.")
         return []
 
     try:
         client = TavilyClient(api_key=api_key)
         response = client.search(query)
     except (MissingAPIKeyError, InvalidAPIKeyError):
-        print("Error: TAVILY_API_KEY was rejected by Tavily. Check the key in .env.")
+        logger.error("TAVILY_API_KEY was rejected by Tavily. Check the key in .env.")
         return []
     except UsageLimitExceededError:
-        print("Error: Tavily usage limit exceeded for this API key.")
+        logger.error("Tavily usage limit exceeded for this API key.")
         return []
     except Exception as exc:
-        print(f"Error: Tavily search failed for {query!r}: {type(exc).__name__}: {exc}")
+        logger.exception("Tavily search failed | query=%r", query)
         return []
 
     return response.get("results", [])

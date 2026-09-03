@@ -7,6 +7,7 @@ token cost - so this is the cheap place to iterate on retrieval quality.
 Run tools/resume_ingest.py first to build the collection.
 """
 
+import logging
 import sys
 from pathlib import Path
 
@@ -23,6 +24,8 @@ from tools.resume_ingest import (  # noqa: E402
     DB_PATH,
     get_embedder,
 )
+
+logger = logging.getLogger(__name__)
 
 # 3 is enough now that section-aware chunking keeps each entry intact. The
 # 4th slot was insurance against boundary damage, and with that fixed it only
@@ -46,10 +49,12 @@ def search_resume(query: str, top_k: int = TOP_K) -> list[dict]:
     """Return the resume chunks closest to ``query``.
 
     Each result is {"id", "text", "distance"}, nearest first. Returns an
-    empty list (after printing why) rather than raising.
+    empty list (after logging why) rather than raising.
     """
     if not DB_PATH.exists():
-        print(f"Error: no resume index at {DB_PATH}. Run tools/resume_ingest.py first.")
+        logger.error(
+            "No resume index at %s. Run tools/resume_ingest.py first.", DB_PATH
+        )
         return []
 
     try:
@@ -59,7 +64,7 @@ def search_resume(query: str, top_k: int = TOP_K) -> list[dict]:
         embedding = _get_embedder().encode([query])[0].tolist()
         result = collection.query(query_embeddings=[embedding], n_results=top_k)
     except Exception as exc:
-        print(f"Error: resume search failed for {query!r}: {type(exc).__name__}: {exc}")
+        logger.exception("Resume search failed | query=%r", query)
         return []
 
     ids = result.get("ids", [[]])[0]

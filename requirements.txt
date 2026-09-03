@@ -14,3 +14,7 @@ chromadb
 # dependency here, so it is declared rather than assumed.
 fastapi
 uvicorn
+
+# Development only - the test suite. No test calls a real
+# provider, so running them costs nothing.
+pytest

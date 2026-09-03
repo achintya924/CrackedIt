@@ -6,13 +6,26 @@ validation, concurrency control, and error mapping. It adds no reasoning of
 its own and calls prepare() unchanged.
 """
 
+import logging
 import threading
 
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 
 from crew import prepare
+from errors import (
+    ConfigurationError,
+    ConversionError,
+    CrewExecutionError,
+    ProviderRateLimitError,
+)
+from logging_config import log_prep_error, setup_logging
 from schemas import CompanyResearch, InterviewQuestionSet, ResumeSuggestionSet
+
+# Configure before anything logs, so startup messages land in the file too.
+LOG_FILE = setup_logging()
+logger = logging.getLogger(__name__)
+logger.info("CrackedIt API starting | logging to %s", LOG_FILE)
 
 app = FastAPI(
     title="CrackedIt",
@@ -82,6 +95,11 @@ def prep_report(request: PrepRequest) -> PrepReport:
     a second caller get a 429 back while the first request is still running.
     """
     if not _pipeline_lock.acquire(blocking=False):
+        logger.warning(
+            "rejected: pipeline busy | company=%s role=%s",
+            request.company,
+            request.role,
+        )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=(
@@ -91,37 +109,63 @@ def prep_report(request: PrepRequest) -> PrepReport:
             ),
         )
 
+    logger.info(
+        "request accepted | company=%s role=%s", request.company, request.role
+    )
+
     try:
         research, questions, suggestions = prepare(request.company, request.role)
-    except Exception as exc:
+
+    except ProviderRateLimitError as exc:
+        # Upstream said slow down, so pass that on rather than reporting a
+        # fault. Retrying later genuinely may succeed.
+        log_prep_error(logger, exc)
+        headers = (
+            {"Retry-After": str(int(exc.retry_after))} if exc.retry_after else None
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                f"Upstream provider rate limit hit during {exc.stage}. "
+                "Please retry shortly."
+            ),
+            headers=headers,
+        ) from exc
+
+    except ConfigurationError as exc:
+        log_prep_error(logger, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Server is misconfigured: {exc.message}",
+        ) from exc
+
+    except (ConversionError, CrewExecutionError) as exc:
+        log_prep_error(logger, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Prep pipeline failed: {type(exc).__name__}.",
+            detail=f"Prep pipeline failed during {exc.stage}.",
         ) from exc
+
+    except Exception as exc:
+        # Genuinely unexpected: log the traceback, tell the caller nothing
+        # beyond the type.
+        logger.exception("unexpected failure in prep pipeline")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Prep pipeline failed unexpectedly: {type(exc).__name__}.",
+        ) from exc
+
     finally:
         _pipeline_lock.release()
 
-    # prepare() reports its own failures by returning None rather than raising,
-    # so a missing section is the signal that something upstream went wrong.
-    missing = [
-        name
-        for name, value in (
-            ("research", research),
-            ("interview_questions", questions),
-            ("resume_suggestions", suggestions),
-        )
-        if value is None
-    ]
-    if missing:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=(
-                f"Prep pipeline produced no {', '.join(missing)}. This is "
-                "usually an LLM rate limit, a search failure, or a schema "
-                "conversion failure; the server log has the cause."
-            ),
-        )
-
+    logger.info(
+        "request complete | company=%s role=%s | %d questions, %d bullets, %d gaps",
+        request.company,
+        request.role,
+        len(questions.questions),
+        len(suggestions.bullets),
+        len(suggestions.gaps),
+    )
     return PrepReport(
         company=request.company,
         role=request.role,

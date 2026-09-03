@@ -35,6 +35,24 @@ GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 CURRENT_YEAR = datetime.now().year
 
 
+def provider_key_name(model: str | None = None) -> str | None:
+    """The env var holding the API key for the configured provider.
+
+    Kept beside build_llm() so the two cannot drift: whatever provider that
+    function routes to is the key an environment check should look for.
+    Returns None for a provider whose key requirement is unknown.
+    """
+    model = model or MODEL
+    for prefix, key in (
+        ("groq/", "GROQ_API_KEY"),
+        ("gemini/", "GEMINI_API_KEY"),
+        ("openai/", "OPENAI_API_KEY"),
+    ):
+        if model.startswith(prefix):
+            return key
+    return None
+
+
 def build_llm() -> LLM:
     """Build the LLM for MODEL, routing Groq around a CrewAI bug.
 

@@ -40,6 +40,9 @@ htmlcov/
 data/
 resume_db/
 
+# Log files - runtime output, not source
+logs/
+
 # OS
 .DS_Store
 Thumbs.db
