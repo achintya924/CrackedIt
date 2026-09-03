@@ -9,3 +9,8 @@ tavily-python
 pdfplumber
 sentence-transformers
 chromadb
+
+# HTTP service. uvicorn already arrives via crewai but is a direct
+# dependency here, so it is declared rather than assumed.
+fastapi
+uvicorn
